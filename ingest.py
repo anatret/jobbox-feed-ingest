@@ -73,7 +73,8 @@ MAX_PARSE = int(os.environ.get('INGEST_MAX') or '120')
 
 # ---------- что возвращает модель ----------
 
-City = Literal['ansan', 'hwaseong', 'incheon', 'yongin', 'pyeongtaek', 'other']
+City = Literal['ansan', 'hwaseong', 'incheon', 'yongin', 'pyeongtaek', 'anseong', 'asan',
+               'cheongju', 'other']
 
 
 class Contact(BaseModel):
@@ -439,7 +440,8 @@ DECISION_SCHEMA = {
                     'properties': {
                         'title': {'type': 'string'},
                         'city': {'type': 'string', 'enum': ['ansan', 'hwaseong', 'incheon',
-                                                            'yongin', 'pyeongtaek', 'other']},
+                                                            'yongin', 'pyeongtaek', 'anseong',
+                                                            'asan', 'cheongju', 'other']},
                         'place': {'type': 'string'},
                         'work': {'type': 'string'},
                         'schedule': {'type': 'string'},
