@@ -399,6 +399,28 @@ def confirm_car(flag: bool, text: str) -> bool:
     return bool(flag and CAR_RE.search(text))
 
 
+# Имя у телефона — человек, а не канал. Модель иногда берёт в имя название
+# канала, из которого пришло сообщение («ВСЕ ВАКАНСИИ КОРЕЯ РАБОТА»), «Админ»
+# или эмодзи. Такое — «Работодатель», как велит prompt.md.
+NAME_LETTER_RE = re.compile(r'[^\W\d_]')
+NOT_NAMES = {'админ', 'администратор', 'admin', 'administrator', 'работодатель'}
+
+
+def _fold(s: Optional[str]) -> str:
+    return re.sub(r'[\W_]+', '', (s or '').casefold())
+
+
+def clean_name(name: Optional[str], chats: tuple[str, ...] = ()) -> Optional[str]:
+    """Имя к телефону; chats — названия канала / чата, откуда сообщение."""
+    n = (name or '').strip()
+    if not n:
+        return None
+    if (not NAME_LETTER_RE.search(n) or _fold(n) in NOT_NAMES
+            or any(_fold(c) and _fold(c) == _fold(n) for c in chats)):
+        return 'Работодатель'
+    return n
+
+
 def slugify(hint: str, h: str, prefix: str = 'tg') -> str:
     s = re.sub(r'[^a-z0-9]+', '-', hint.lower()).strip('-')[:48] or 'ad'
     return f'{prefix}-{s}-{h[:6]}'
@@ -526,8 +548,9 @@ class Parser:
         raise RuntimeError('OpenAI: пустой ответ')
 
 
-def to_row(item: Item, slug: str, text: str) -> dict:
-    """text — часть сообщения, из которой модель сделала эту карточку."""
+def to_row(item: Item, slug: str, text: str, chats: tuple[str, ...] = ()) -> dict:
+    """text — часть сообщения, из которой модель сделала эту карточку;
+    chats — названия канала / чата (не имя человека, clean_name)."""
     a = item.ad
     contacts = []
     for c in a.contacts:
@@ -535,7 +558,8 @@ def to_row(item: Item, slug: str, text: str) -> dict:
         if re.fullmatch(r'01\d{8,9}', d):
             note = clean_note(c.note, text)
             contacts.append({k: v for k, v in
-                             {'phone': d, 'name': c.name, 'note': note}.items() if v})
+                             {'phone': d, 'name': clean_name(c.name, chats),
+                              'note': note}.items() if v})
     if not contacts:
         raise ValueError('нет корректного телефона')
     return {
@@ -556,12 +580,12 @@ def to_row(item: Item, slug: str, text: str) -> dict:
     }
 
 
-def to_item(item: Item, text: str, cands: list[dict]) -> dict:
+def to_item(item: Item, text: str, cands: list[dict], chats: tuple[str, ...] = ()) -> dict:
     """Карточка на проверку владельцу — в виде items очереди ad_submissions
     (как decisionToItems в submit-job-ad): поля ingest_upsert_ad без slug и
     posted_at, плюс action / update_slug / update_title / slug_hint / moderation."""
     titles = {c['slug']: c['title'] for c in cands}
-    row = to_row(item, '', text)
+    row = to_row(item, '', text, chats)
     del row['slug'], row['posted_at']
     update = item.action == 'update' and item.update_slug in titles
     return {
@@ -584,6 +608,8 @@ class Msg:
     text: str
     sender: str
     truncated: bool = False
+    # Названия канала / чата и отправителя-канала: это не имя человека.
+    chats: tuple[str, ...] = ()
 
     @property
     def slug_prefix(self) -> str:
@@ -610,6 +636,14 @@ def fetch_kakao(db: 'Db', sources, state) -> list[Msg]:
 
 # ---------- Telegram ----------
 
+def sender_chat(msg) -> Optional[str]:
+    """Название, если пишет сам канал или группа, а не человек."""
+    s = msg.sender
+    if getattr(msg, 'post_author', None) or s is None or getattr(s, 'first_name', None):
+        return None
+    return getattr(s, 'title', None)
+
+
 def sender_name(msg) -> str:
     if getattr(msg, 'post_author', None):
         return msg.post_author
@@ -629,6 +663,7 @@ async def fetch(tg, sources, state) -> list[Msg]:
             continue
         key = src['chat'] + (f'/{src["topic_id"]}' if src.get('topic_id') else '')
         entity = await tg.get_entity(src['chat'])
+        title = getattr(entity, 'title', None)
         last = state.get(key, 0)
         kw = {'reply_to': int(src['topic_id'])} if src.get('topic_id') else {}
         msgs = []
@@ -638,7 +673,9 @@ async def fetch(tg, sources, state) -> list[Msg]:
             if not m.action:
                 msgs.append(m)
         for m in msgs:
-            out.append(Msg(key, m.id, m.date, (m.message or '').strip(), sender_name(m)))
+            chats = tuple(x for x in {title, sender_chat(m)} if x)
+            out.append(Msg(key, m.id, m.date, (m.message or '').strip(), sender_name(m),
+                           chats=chats))
         state[key] = max([last] + [m.id for m in msgs])
     return out
 
@@ -756,7 +793,7 @@ async def run() -> int:
                         db.rpc('ingest_hold', {'p': {
                             'source': key, 'message_id': m.id, 'source_text': text,
                             'text_hash': h,
-                            'items': [to_item(it, part, cands) for it, part in held]}})
+                            'items': [to_item(it, part, cands, m.chats) for it, part in held]}})
                     stats['hold'] += 1
                     held_note = 'на проверке: ' + '; '.join(
                         it.moderation.reason or it.moderation.verdict for it, _ in held)
@@ -787,7 +824,7 @@ async def run() -> int:
                                 n += 1
                             kinds.add('new')
                             new_titles.append(f'{it.ad.title} ({it.ad.place})')
-                        row = to_row(it, slug, part)
+                        row = to_row(it, slug, part, m.chats)
                         if not DRY:
                             db.rpc('ingest_upsert_ad', {'p': row})
                         slugs.append(slug)
