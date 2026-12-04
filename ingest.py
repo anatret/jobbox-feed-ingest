@@ -661,6 +661,7 @@ class Msg:
     text: str
     sender: str
     truncated: bool = False
+    photo: bool = False  # с картинкой (её не читаем — только для журнала)
     # Названия канала / чата и отправителя-канала: это не имя человека.
     chats: tuple[str, ...] = ()
 
@@ -728,7 +729,7 @@ async def fetch(tg, sources, state) -> list[Msg]:
         for m in msgs:
             chats = tuple(x for x in {title, sender_chat(m)} if x)
             out.append(Msg(key, m.id, m.date, (m.message or '').strip(), sender_name(m),
-                           chats=chats))
+                           chats=chats, photo=bool(m.photo)))
         state[key] = max([last] + [m.id for m in msgs])
     return out
 
@@ -776,7 +777,8 @@ async def run() -> int:
             if not phones and not m.truncated:
                 stats['no_phone'] += 1
                 db.log(**base, decision='skip',
-                       note='нет телефона: ' + no_phone_kind(text))
+                       note='нет телефона: ' + no_phone_kind(text)
+                       + (' + картинка' if m.photo else ''))
                 done_ids[key] = max(done_ids.get(key, 0), m.id)
                 continue
 
@@ -794,7 +796,8 @@ async def run() -> int:
             if not prev and not phones:
                 stats['no_phone'] += 1
                 db.log(**base, decision='skip',
-                       note='нет телефона: ' + no_phone_kind(text) + cut)
+                       note='нет телефона: ' + no_phone_kind(text)
+                       + (' + картинка' if m.photo else '') + cut)
                 done_ids[key] = max(done_ids.get(key, 0), m.id)
                 continue
             if prev:
