@@ -83,6 +83,14 @@ class Contact(BaseModel):
     note: Optional[str] = None
 
 
+class PayAmount(BaseModel):
+    """Одна сумма основной оплаты: кому, сколько, за что. Приложение
+    показывает по ним оплату за день — своему полу или обе."""
+    who: Literal['men', 'women', 'any']
+    amount: int
+    unit: Literal['hour', 'day', 'week', 'month']
+
+
 class Ad(BaseModel):
     title: str
     city: City
@@ -90,6 +98,8 @@ class Ad(BaseModel):
     work: str
     schedule: str
     pay: str
+    pay_amounts: list[PayAmount] = Field(
+        default_factory=list, description='Суммы оплаты: кому, сколько, за что')
     audience: Literal['women', 'men', 'any']
     age: Optional[str] = None
     visas: Optional[str] = None
@@ -462,7 +472,7 @@ DECISION_SCHEMA = {
                 'ad': {
                     'type': 'object', 'additionalProperties': False,
                     'required': ['title', 'city', 'place', 'work', 'schedule', 'pay',
-                                 'audience', 'age', 'visas', 'transport', 'conditions',
+                                 'pay_amounts', 'audience', 'age', 'visas', 'transport', 'conditions',
                                  'rhythm', 'has_shuttle', 'needs_car', 'urgent',
                                  'hourly_rate', 'shifts', 'job_kind', 'contacts'],
                     'properties': {
@@ -474,6 +484,14 @@ DECISION_SCHEMA = {
                         'work': {'type': 'string'},
                         'schedule': {'type': 'string'},
                         'pay': {'type': 'string'},
+                        'pay_amounts': {'type': 'array', 'items': {
+                            'type': 'object', 'additionalProperties': False,
+                            'required': ['who', 'amount', 'unit'],
+                            'properties': {
+                                'who': {'type': 'string', 'enum': ['men', 'women', 'any']},
+                                'amount': {'type': 'integer'},
+                                'unit': {'type': 'string',
+                                         'enum': ['hour', 'day', 'week', 'month']}}}},
                         'audience': {'type': 'string', 'enum': ['women', 'men', 'any']},
                         'age': _nullable('string'),
                         'visas': _nullable('string'),
@@ -571,6 +589,9 @@ def to_row(item: Item, slug: str, text: str, chats: tuple[str, ...] = ()) -> dic
     return {
         'slug': slug, 'title': a.title, 'city': a.city, 'place': a.place,
         'work': a.work, 'schedule': a.schedule, 'pay': a.pay,
+        # Суммы по полу и за что — приложение считает из них оплату за
+        # день; неправдоподобные ingest_upsert_ad отбросит.
+        'pay_amounts': [p.model_dump() for p in a.pay_amounts],
         'audience': a.audience, 'age': a.age, 'visas': a.visas,
         'transport': a.transport, 'conditions': a.conditions, 'rhythm': a.rhythm,
         'has_shuttle': a.has_shuttle, 'needs_car': confirm_car(a.needs_car, text),
