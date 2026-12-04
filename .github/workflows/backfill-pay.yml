@@ -1,0 +1,42 @@
+name: Дозаполнить оплату (pay_amounts)
+
+# Разово, вручную: см. backfill_pay.py.
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: 'Не больше N карточек (0 — все)'
+        default: '0'
+      dry_run:
+        description: 'Проверка без записи в базу'
+        type: boolean
+        default: true
+
+concurrency:
+  group: backfill-pay
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Дозаполнение
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          BACKFILL_LIMIT: ${{ inputs.limit }}
+          BACKFILL_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: python backfill_pay.py
