@@ -290,6 +290,32 @@ def norm_text(text: str) -> str:
     return re.sub(r'[\W_]+', ' ', text.lower()).strip()[:2000]
 
 
+JOBISH_RE = re.compile(r'требу|ваканс|набор|оплат|зарплат|ставк|смен|завод|склад|фабрик|'
+                       r'график|\bвон\b|₩|krw|구인|모집|시급|일급', re.I)
+LINK_RE = re.compile(r't\.me/|@[A-Za-z]\w{3,}|open\.kakao|kakao\.com|whatsapp|wa\.me', re.I)
+LOOSE_PHONE_RE = re.compile(r'[0OoОо]\W{0,3}1\W{0,3}[0OoОо](?:\W{0,3}\d){7,8}')
+
+
+def no_phone_kind(text: str) -> str:
+    """Что за сообщение без телефона — без текста, для разбора в журнале.
+
+    Нужно понять, не теряем ли вакансии: пустое (фото, стикер), короткое
+    (переписка), со ссылкой / @имя, номер в необычной записи, похоже на
+    вакансию.
+    """
+    t = (text or '').strip()
+    if not t:
+        return 'пусто'
+    if LOOSE_PHONE_RE.search(t):
+        return 'похоже на номер'
+    jobish = len(t) >= 150 and len(JOBISH_RE.findall(t)) >= 2
+    if LINK_RE.search(t):
+        return 'вакансия, связь по ссылке' if jobish else 'ссылка'
+    if jobish:
+        return 'похоже на вакансию'
+    return 'короткое' if len(t) < 80 else 'прочее'
+
+
 def text_hash(text: str) -> str:
     norm = re.sub(r'[\W_]+', '', text.lower())
     return hashlib.sha1(norm.encode()).hexdigest()
@@ -749,7 +775,8 @@ async def run() -> int:
             cut = '; текст обрезан уведомлением' if m.truncated else ''
             if not phones and not m.truncated:
                 stats['no_phone'] += 1
-                db.log(**base, decision='skip', note='нет телефона')
+                db.log(**base, decision='skip',
+                       note='нет телефона: ' + no_phone_kind(text))
                 done_ids[key] = max(done_ids.get(key, 0), m.id)
                 continue
 
@@ -766,7 +793,8 @@ async def run() -> int:
                 prev = similar = db.prefix_match(key, norm)
             if not prev and not phones:
                 stats['no_phone'] += 1
-                db.log(**base, decision='skip', note='нет телефона' + cut)
+                db.log(**base, decision='skip',
+                       note='нет телефона: ' + no_phone_kind(text) + cut)
                 done_ids[key] = max(done_ids.get(key, 0), m.id)
                 continue
             if prev:
