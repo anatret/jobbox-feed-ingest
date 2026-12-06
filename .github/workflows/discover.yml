@@ -1,0 +1,39 @@
+name: Поиск новых групп
+
+# Разово, вручную: см. discover.py. Только чтение Telegram и базы.
+on:
+  workflow_dispatch:
+    inputs:
+      extra:
+        description: 'Ещё группы для оценки: @имя через запятую'
+        default: ''
+
+# Та же очередь, что у сборщика: одна сессия Telegram не работает дважды сразу.
+concurrency:
+  group: feed-ingest
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Поиск
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          DISCOVER_EXTRA: ${{ inputs.extra }}
+        run: python discover.py
