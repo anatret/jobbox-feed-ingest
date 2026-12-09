@@ -335,13 +335,13 @@ FAR_RE = re.compile(
     r'|Каннын|Ганнын|Гангнын|Канвон|Гангвон|Донхе'
     r'|Тонхе|Самчхок|Сокчхо|Вонджу|Чхунджу|Чунджу|Чечхон|Джечхон'
     r'|Чеджу|Джеджу|Сосан|Танджин|Данджин|Дангджин|Тангджин|Тхэан|Иксан'
-    r'|Кунсан|Гунсан|Чонджу|Джонджу|Ёнджу|Андон|Ульджин|Чхунчхон'
+    r'|Кунсан|Гунсан|Чонджу|Джонджу|Ёнджу|Андон|Ульджин|Чхунчхон|Вандо|Кимыльдо'
     r'|Busan|Gimhae|Geoje|Ulsan|Yangsan|Daegu|Gumi|Gyeongju|Pohang|Changwon|Masan'
     r'|Mokpo|Yeosu|Suncheon|Gwangyang|Gangneung|Wonju|Chuncheon|Chungju|Jecheon'
     r'|Jeju|Seosan|Dangjin|Taean|Iksan|Gunsan|Jeonju|Andong'
     # Корейские объявления пишут место по-корейски («강원 인제», «경남 김해»).
     r'|부산|김해|진영|거제|울산|양산|대구|경남|경북|경상|구미|경주|포항|목포|신안|해남'
-    r'|창원|마산|진해|김천|경산|칠곡|영천|밀양|통영'
+    r'|창원|마산|진해|김천|경산|칠곡|영천|밀양|통영|완도|금일도'
     r'|여수|광양|나주|순천|전남|전북|전라|익산|군산|전주|강원|강릉|원주|춘천|동해|삼척'
     r'|속초|충주|제천|제주|서산|당진|태안|영주'
     r'|안동|울진)', re.I)
@@ -645,6 +645,40 @@ def to_row(item: Item, slug: str, text: str, chats: tuple[str, ...] = ()) -> dic
     }
 
 
+def norm_title(title: Optional[str]) -> str:
+    """Заголовок для сравнения: строчные буквы и цифры, ё = е."""
+    return re.sub(r'[\W_]+', '', (title or '').lower().replace('ё', 'е'))
+
+
+def pick_update(action: str, update_slug: Optional[str], title: str,
+                cands: list[dict], used) -> tuple[Optional[str], str]:
+    """Какую карточку обновить: (slug или None — новая, почему).
+
+    model — модель выбрала карточку из кандидатов; same_title — модель
+    ответила «new» (или назвала карточку, которой нет), но у тех же телефонов
+    уже есть карточка с тем же заголовком: это повтор, обновляем её (9.12:
+    так появлялось ~4% ленты, кандидат был у модели перед глазами);
+    unknown_slug — модель назвала карточку не из списка; new — новая.
+    Две части одного текста одну карточку не обновляют (used)."""
+    known = {c['slug'] for c in cands}
+    if action == 'update' and update_slug in known and update_slug not in used:
+        return update_slug, 'model'
+    t = norm_title(title)
+    if t:
+        for c in cands:  # свежие первыми (ingest_find_by_phones)
+            if c['slug'] not in used and norm_title(c.get('title')) == t:
+                return c['slug'], 'same_title'
+    if action == 'update' and update_slug not in known:
+        return None, 'unknown_slug'
+    return None, 'new'
+
+
+PICK_NOTES = {
+    'same_title': 'модель: новая, но заголовок как у прежней — обновлена прежняя',
+    'unknown_slug': 'модель назвала карточку не из кандидатов — новая',
+}
+
+
 def to_item(item: Item, text: str, cands: list[dict], chats: tuple[str, ...] = ()) -> dict:
     """Карточка на проверку владельцу — в виде items очереди ad_submissions
     (как decisionToItems в submit-job-ad): поля ingest_upsert_ad без slug и
@@ -652,11 +686,11 @@ def to_item(item: Item, text: str, cands: list[dict], chats: tuple[str, ...] = (
     titles = {c['slug']: c['title'] for c in cands}
     row = to_row(item, '', text, chats)
     del row['slug'], row['posted_at']
-    update = item.action == 'update' and item.update_slug in titles
+    upd, _ = pick_update(item.action, item.update_slug, item.ad.title, cands, ())
     return {
-        'action': 'update' if update else 'new',
-        'update_slug': item.update_slug if update else None,
-        'update_title': titles.get(item.update_slug) if update else None,
+        'action': 'update' if upd else 'new',
+        'update_slug': upd,
+        'update_title': titles.get(upd) if upd else None,
         'slug_hint': item.slug_hint,
         'moderation': item.moderation.model_dump(),
         **row,
@@ -769,7 +803,8 @@ async def run() -> int:
             tg, tg_broken = None, True
 
     stats = {'messages': 0, 'no_phone': 0, 'duplicate': 0, 'bump': 0,
-             'skip': 0, 'hold': 0, 'new': 0, 'update': 0, 'error': 0}
+             'skip': 0, 'hold': 0, 'new': 0, 'update': 0, 'error': 0,
+             'same_title': 0}
     new_titles, upd_titles, skipped, errors = [], [], [], []
     done_ids: dict[str, int] = {}
 
@@ -877,13 +912,17 @@ async def run() -> int:
                     skipped.append(reason or '—')
                     db.log(**base, decision='skip', note=reason)
                 else:
-                    slugs, kinds = [], set()
-                    known = {c['slug'] for c in cands}
+                    slugs, kinds, picks = [], set(), []
                     for it, part in pairs:
                         # Две части не обновляют одну карточку: вторая — новая.
-                        if (it.action == 'update' and it.update_slug in known
-                                and it.update_slug not in slugs):
-                            slug = it.update_slug
+                        upd, why = pick_update(it.action, it.update_slug, it.ad.title,
+                                               cands, slugs)
+                        if why in PICK_NOTES:
+                            picks.append(PICK_NOTES[why])
+                        if why == 'same_title':
+                            stats['same_title'] += 1
+                        if upd:
+                            slug = upd
                             kinds.add('update')
                             upd_titles.append(it.ad.title)
                         else:
@@ -900,7 +939,8 @@ async def run() -> int:
                         slugs.append(slug)
                     kind = 'new' if 'new' in kinds else 'update'
                     stats[kind] += 1
-                    note = '; '.join(x for x in [cut[2:], held_note, banned_note] if x) or None
+                    note = '; '.join(x for x in [cut[2:], *dict.fromkeys(picks),
+                                                 held_note, banned_note] if x) or None
                     db.log(**base, decision=kind, slugs=slugs,
                            note=note[:500] if note else None)
             except Exception as e:  # одно сообщение не должно ронять весь проход
@@ -944,7 +984,8 @@ def make_summary(stats, new, updated, errors, active) -> str:
         f'JobBox {now:%H:%M}',
         f'Сообщений: {stats["messages"]}',
         f'Новых: {new}',
-        f'Повторов: {repeats}',
+        f'Повторов: {repeats}'
+        + (f' (по заголовку: {stats["same_title"]})' if stats['same_title'] else ''),
         f'Не работа: {stats["skip"] + stats["no_phone"]}',
     ]
     if stats['hold']:
