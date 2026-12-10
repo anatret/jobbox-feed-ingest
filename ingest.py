@@ -257,6 +257,11 @@ class Db:
         return bool(r.json())
 
 
+def is_skipped(row: dict) -> bool:
+    """Строка журнала без карточки: пост пропущен (нет телефона, не работа)."""
+    return row['decision'] == 'skip' or not row.get('slugs')
+
+
 def best_match(rows: list[dict], norm: str, prefix: bool, need: float) -> Optional[dict]:
     """Лучшее совпадение текста со строками журнала; prefix — с их началом."""
     if prefix and len(norm) < 80:
@@ -804,7 +809,7 @@ async def run() -> int:
 
     stats = {'messages': 0, 'no_phone': 0, 'duplicate': 0, 'bump': 0,
              'skip': 0, 'hold': 0, 'new': 0, 'update': 0, 'error': 0,
-             'same_title': 0}
+             'same_title': 0, 'cut_bump': 0}
     new_titles, upd_titles, skipped, errors = [], [], [], []
     done_ids: dict[str, int] = {}
 
@@ -836,10 +841,17 @@ async def run() -> int:
             # Обрезанный текст Kakao — сравнить с началом прежних постов.
             prev = db.seen(h)
             similar = None
-            if not prev and phones:
-                prev = similar = db.similar(phones, norm, prefix=m.truncated)
-            if not prev and m.truncated:
-                prev = similar = db.prefix_match(key, norm)
+            # Обрезанный повтор, первая копия которого пропущена (телефон был
+            # за обрезкой): полный текст с тех пор мог стать карточкой —
+            # найти её по началу текста и поднять, а не считать повтором.
+            look = not prev or (m.truncated and is_skipped(prev))
+            if look and phones:
+                similar = db.similar(phones, norm, prefix=m.truncated)
+            if look and not similar and m.truncated:
+                similar = db.prefix_match(key, norm)
+            revived = bool(prev and similar)
+            if similar:
+                prev = similar
             if not prev and not phones:
                 stats['no_phone'] += 1
                 db.log(**base, decision='skip',
@@ -850,7 +862,7 @@ async def run() -> int:
             if prev:
                 why = (f'похоже на прежний пост на {round(similar["ratio"] * 100)}%{cut}'
                        if similar else None)
-                if prev['decision'] == 'skip' or not prev['slugs']:
+                if is_skipped(prev):
                     stats['duplicate'] += 1
                     db.log(**base, decision='duplicate', note='тот же текст пропущен ранее')
                 else:
@@ -863,6 +875,7 @@ async def run() -> int:
                         if not DRY:
                             db.rpc('ingest_bump', {'p_slugs': prev['slugs']})
                         stats['bump'] += 1
+                        stats['cut_bump'] += revived
                         db.log(**base, decision='bump', slugs=prev['slugs'], note=why)
                 done_ids[key] = max(done_ids.get(key, 0), m.id)
                 continue
@@ -985,7 +998,8 @@ def make_summary(stats, new, updated, errors, active) -> str:
         f'Сообщений: {stats["messages"]}',
         f'Новых: {new}',
         f'Повторов: {repeats}'
-        + (f' (по заголовку: {stats["same_title"]})' if stats['same_title'] else ''),
+        + (f' (по заголовку: {stats["same_title"]})' if stats['same_title'] else '')
+        + (f' (обрезанных по началу: {stats["cut_bump"]})' if stats['cut_bump'] else ''),
         f'Не работа: {stats["skip"] + stats["no_phone"]}',
     ]
     if stats['hold']:
