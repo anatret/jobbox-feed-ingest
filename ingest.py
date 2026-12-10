@@ -378,6 +378,24 @@ def far_reason(place: str, title: str = '') -> str:
     return f'далёкий регион: {m.group(0) if m else place}'
 
 
+def ours_far_skip(reason: Optional[str]) -> Optional[str]:
+    """Модель пропустила как «далёкий регион», а названные ею места — наш
+    регион (OURS_RE) и далёких среди них нет: вернуть эти места, иначе None.
+    5–9.12 так терялось ~3 вакансии в день (Сеул, Ичхон, Паджу, Кимпо, Тэджон)."""
+    if not reason or not reason.lower().startswith('далёкий регион'):
+        return None
+    places = reason.split(':', 1)[1].strip() if ':' in reason else ''
+    if places and OURS_RE.search(places) and not FAR_RE.search(places):
+        return places
+    return None
+
+
+OURS_HINT = ('{places} — это наш регион (см. «Наш регион»: весь Сеул, вся провинция '
+             'Кёнгидо, Тэджон, Чхонджу и др.). По региону это сообщение не пропускай; '
+             'остальные правила те же.')
+OURS_NOTE = 'модель сочла далёким наш регион — разобрано повторно'
+
+
 # ---------- несколько объявлений в одном тексте ----------
 
 # Заголовок сообщения, скопированного из чата: «[26.11.2026 6:00] Сандра: …»
@@ -579,7 +597,9 @@ class Parser:
         self.tokens_out = 0
 
     def decide(self, msg_text: str, sender: str, when: datetime,
-               candidates: list[dict]) -> Decision:
+               candidates: list[dict], hint: str = '') -> Decision:
+        """hint — подсказка для повторного разбора (ours_far_skip); без неё
+        вид сообщения тот же, что modelInput в feed_ad.ts приложения."""
         cand = '\n'.join(
             f'- slug={c["slug"]} | {c["title"]} | {c.get("place") or ""} | '
             f'{(c.get("work_description") or "")[:160]} | '
@@ -591,6 +611,8 @@ class Parser:
             f'Сообщение от «{sender}», {when.astimezone(KST):%d.%m.%Y %H:%M}:\n'
             f'<message>\n{msg_text}\n</message>\n\n'
             f'Существующие карточки с этими телефонами:\n{cand}')
+        if hint:
+            user += f'\n\nВажно: {hint}'
         r = self.http.post('/responses', json={
             'model': MODEL,
             'instructions': self.instructions,
@@ -809,7 +831,7 @@ async def run() -> int:
 
     stats = {'messages': 0, 'no_phone': 0, 'duplicate': 0, 'bump': 0,
              'skip': 0, 'hold': 0, 'new': 0, 'update': 0, 'error': 0,
-             'same_title': 0, 'cut_bump': 0}
+             'same_title': 0, 'cut_bump': 0, 'region_retry': 0, 'region_saved': 0}
     new_titles, upd_titles, skipped, errors = [], [], [], []
     done_ids: dict[str, int] = {}
 
@@ -888,8 +910,17 @@ async def run() -> int:
                 # Несколько вакансий в одном тексте — модель разбирает каждую
                 # часть отдельно (split_parts).
                 pairs, reasons = [], []
+                region_retry = False
                 for part, who in split_parts(text):
                     dec = parser.decide(part, who or m.sender, m.date, cands)
+                    ours = None if dec.items else ours_far_skip(dec.skip_reason)
+                    if ours:
+                        # Модель сочла далёким наш город — ещё раз с подсказкой.
+                        stats['region_retry'] += 1
+                        region_retry = True
+                        dec = parser.decide(part, who or m.sender, m.date, cands,
+                                            hint=OURS_HINT.format(places=ours))
+                        stats['region_saved'] += bool(dec.items)
                     pairs += [(it, part) for it in dec.items]
                     if dec.skip_reason:
                         reasons.append(dec.skip_reason)
@@ -921,6 +952,8 @@ async def run() -> int:
                     reason = (banned_note if banned
                               else far_reason(far[0].ad.place, far[0].ad.title) if far
                               else (reasons[0] if reasons else ''))[:200] or None
+                    if region_retry and reason:
+                        reason = f'{reason} (повторно)'
                     stats['skip'] += 1
                     skipped.append(reason or '—')
                     db.log(**base, decision='skip', note=reason)
@@ -953,6 +986,7 @@ async def run() -> int:
                     kind = 'new' if 'new' in kinds else 'update'
                     stats[kind] += 1
                     note = '; '.join(x for x in [cut[2:], *dict.fromkeys(picks),
+                                                 OURS_NOTE if region_retry else None,
                                                  held_note, banned_note] if x) or None
                     db.log(**base, decision=kind, slugs=slugs,
                            note=note[:500] if note else None)
@@ -1004,6 +1038,9 @@ def make_summary(stats, new, updated, errors, active) -> str:
     ]
     if stats['hold']:
         lines.append(f'На проверку: {stats["hold"]}')
+    if stats['region_retry']:
+        lines.append(f'Наш регион, разобрано повторно: {stats["region_retry"]}, '
+                     f'в ленту: {stats["region_saved"]}')
     if active is not None:
         lines.append(f'В ленте: {active}')
     if errors:
