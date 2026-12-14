@@ -31,7 +31,7 @@ SMALL_HOURLY = re.compile(r'(?<!\d)(?<!\d )\d{1,4}\s*вон\s*/\s*час')
 
 # Как clean_pay_amounts в базе (миграция 20261214150000_pay_units_guard).
 RANGES = {'hour': (9000, 30000), 'day': (30000, 1000000),
-          'week': (250000, 5000000), 'month': (500000, 15000000)}
+          'week': (400000, 5000000), 'month': (500000, 15000000)}
 
 
 def clean(items: list[dict]) -> list[dict]:
@@ -42,7 +42,7 @@ def clean(items: list[dict]) -> list[dict]:
             continue
         if unit == 'hour' and amount > 30000:
             unit = 'day'
-        if unit == 'week' and amount < 250000:
+        if unit == 'week' and amount < 400000:
             unit = 'day'
         lo, hi = RANGES[unit]
         if lo <= amount <= hi:
@@ -54,7 +54,7 @@ def suspicious(card: dict) -> bool:
     for a in card.get('pay_amounts') or []:
         if a.get('unit') == 'hour' and not 9000 <= a.get('amount', 0) <= 30000:
             return True
-        if a.get('unit') == 'week' and a.get('amount', 0) < 250000:
+        if a.get('unit') == 'week' and a.get('amount', 0) < 400000:
             return True
     if (card.get('hourly_rate') or 0) > 30000:
         return True
