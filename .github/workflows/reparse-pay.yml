@@ -1,0 +1,38 @@
+name: Заново разобрать оплату (единицы)
+
+# Разово, вручную: см. reparse_pay.py.
+on:
+  workflow_dispatch:
+    inputs:
+      write:
+        description: 'Записать в базу (иначе только проверка)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: reparse-pay
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  reparse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Разбор
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          REPARSE_WRITE: ${{ inputs.write && '1' || '' }}
+        run: python reparse_pay.py
