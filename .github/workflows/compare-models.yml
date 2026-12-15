@@ -1,0 +1,54 @@
+name: Сравнить модели разбора
+
+# Вручную: см. compare_models.py. В лог — только числа; тексты и ответы
+# моделей — в артефакте, зашифрованном открытым ключом compare_pubkey.pem
+# (закрытый ключ — только у владельца).
+on:
+  workflow_dispatch:
+
+# Сессия Telegram — не одновременно со сборщиком.
+concurrency:
+  group: feed-ingest
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Сравнение
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python compare_models.py
+      - name: Шифрование
+        if: always()
+        run: |
+          test -f results.json || exit 0
+          openssl rand -hex 32 > k.txt
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:k.txt -in results.json -out results.enc
+          openssl pkeyutl -encrypt -pubin -inkey compare_pubkey.pem -pkeyopt rsa_padding_mode:oaep -in k.txt -out results.key
+          rm k.txt results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results
+          path: |
+            results.enc
+            results.key
+          if-no-files-found: ignore
+          retention-days: 3
