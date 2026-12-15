@@ -5,8 +5,9 @@
 (concurrency feed-ingest): нужна та же сессия Telegram.
   1. Выборка сообщений за неделю, которые разбирала модель (new, update,
      skip, hold), с исходными текстами из Telegram / kakao_inbox.
-  2. Каждое разбирается так же, как в ingest.py (split_parts, кандидаты по
-     телефонам, тот же промпт и схема), каждой настройкой из CONFIGS.
+  2. Каждое разбирается так же, как в ingest.py (Parser, split_parts,
+     кандидаты по телефонам, повтор с подсказкой, отсев далёких), каждой
+     настройкой из CONFIGS; «Сейчас» — время сообщения + 15 минут.
   3. В лог — только числа; тексты и ответы — в results.json, который workflow
      шифрует открытым ключом compare_pubkey.pem (закрытый — только у
      владельца): репозиторий публичный.
@@ -18,21 +19,20 @@ import asyncio
 import json
 import os
 import random
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-import httpx
 
-from ingest import (DECISION_SCHEMA, HERE, KAKAO_ID_BASE, KST, Db, Decision,
-                    phones_of, sender_name, split_parts)
+from ingest import (HERE, KAKAO_ID_BASE, KST, OURS_HINT, Db, Parser, is_far,
+                    ours_far_skip, phones_of, sender_name, split_parts)
 
 CONFIGS = {
-    'mini': {'model': 'gpt-4.1-mini', 'temperature': 0},
-    'luna-none': {'model': 'gpt-6-luna', 'reasoning': {'effort': 'none'}},
-    'luna-low': {'model': 'gpt-6-luna', 'reasoning': {'effort': 'low'}},
-    'luna-medium': {'model': 'gpt-6-luna', 'reasoning': {'effort': 'medium'}},
+    'mini': {'model': 'gpt-4.1-mini'},
+    'mini-2': {'model': 'gpt-4.1-mini'},
+    'luna-none': {'model': 'gpt-6-luna', 'effort': 'none'},
+    'luna-low': {'model': 'gpt-6-luna', 'effort': 'low'},
+    'luna-medium': {'model': 'gpt-6-luna', 'effort': 'medium'},
 }
 # Цена за 1 млн токенов: вход, кэшированный вход, выход (рассуждение — как выход).
 PRICE = {'gpt-4.1-mini': (0.40, 0.10, 1.60), 'gpt-6-luna': (0.10, 0.01, 0.50)}
@@ -95,50 +95,38 @@ async def fetch_texts(rows: list[dict]) -> list[dict]:
 
 # ---------- compare ----------
 
-def model_input(msg_text: str, sender: str, when: datetime, candidates: list[dict]) -> str:
-    """Как Parser.decide в ingest.py (без подсказки)."""
-    cand = '\n'.join(
-        f'- slug={c["slug"]} | {c["title"]} | {c.get("place") or ""} | '
-        f'{(c.get("work_description") or "")[:160]} | '
-        f'{"активна" if c["is_active"] else "снята"}'
-        for c in candidates) or '(нет)'
-    now = datetime.now(KST)
-    return (f'Сейчас: {now:%d.%m.%Y %H:%M} по Корее.\n'
-            f'Сообщение от «{sender}», {when.astimezone(KST):%d.%m.%Y %H:%M}:\n'
-            f'<message>\n{msg_text}\n</message>\n\n'
-            f'Существующие карточки с этими телефонами:\n{cand}')
+def pipeline(parser: Parser, m: dict, cands: list[dict]) -> dict:
+    """Как главный проход ingest.py: части, повтор с подсказкой, далёкие.
+    «Сейчас» — через 15 минут после сообщения, как в обычном запуске."""
+    when = datetime.fromisoformat(m['date'])
+    now = when.astimezone(KST) + timedelta(minutes=15)
+    items, reasons, retried = [], [], 0
+    for part, who in split_parts(m['text']):
+        dec = parser.decide(part, who or m['sender'], when, cands, now=now)
+        ours = None if dec.items else ours_far_skip(dec.skip_reason)
+        if ours:
+            retried += 1
+            dec = parser.decide(part, who or m['sender'], when, cands,
+                                hint=OURS_HINT.format(places=ours), now=now)
+        items += dec.items
+        if dec.skip_reason:
+            reasons.append(dec.skip_reason)
+    far = [it for it in items if is_far(it.ad.place, it.ad.title)]
+    items = [it for it in items if it not in far]
+    return {'items': [it.model_dump() for it in items], 'reasons': reasons,
+            'far': len(far), 'retried': retried}
 
 
-def call(ai: httpx.Client, instructions: str, cfg: dict, user: str) -> dict:
+def run_one(m: dict, name: str, cfg: dict) -> dict:
+    parser = Parser(cfg['model'], cfg.get('effort', 'low'))
     t0 = time.monotonic()
-    body = {**cfg, 'instructions': instructions, 'input': user,
-            'text': {'format': {'type': 'json_schema', 'name': 'job_ad_decision',
-                                'strict': True, 'schema': DECISION_SCHEMA}}}
     try:
-        r = ai.post('/responses', json=body)
+        res = pipeline(parser, m, m['cands'])
     except Exception as e:
-        return {'error': f'{type(e).__name__}', 'sec': time.monotonic() - t0}
-    sec = time.monotonic() - t0
-    if r.status_code != 200:
-        return {'error': f'{r.status_code}: {r.text[:300]}', 'sec': sec}
-    data = r.json()
-    u = data.get('usage') or {}
-    res = {'sec': sec, 'in': u.get('input_tokens', 0),
-           'cached': (u.get('input_tokens_details') or {}).get('cached_tokens', 0),
-           'out': u.get('output_tokens', 0),
-           'reasoning': (u.get('output_tokens_details') or {}).get('reasoning_tokens', 0)}
-    for item in data.get('output') or []:
-        for part in item.get('content') or []:
-            if part.get('type') == 'output_text':
-                try:
-                    res['decision'] = Decision.model_validate_json(part['text']).model_dump()
-                except Exception as e:
-                    res['error'] = f'schema: {type(e).__name__}'
-                return res
-            if part.get('type') == 'refusal':
-                res['error'] = 'refusal'
-                return res
-    res['error'] = 'empty'
+        res = {'error': f'{type(e).__name__}: {str(e)[:200]}'}
+    res.update(sec=time.monotonic() - t0, calls=parser.calls, tin=parser.tokens_in,
+               cached=parser.tokens_cached, tout=parser.tokens_out,
+               reasoning=parser.tokens_reasoning)
     return res
 
 
@@ -151,89 +139,85 @@ def brief(item: dict) -> dict:
         'shifts': sorted(a['shifts']), 'hourly_rate': a.get('hourly_rate'),
         'pay_amounts': sorted((p['who'], p['unit'], p['amount']) for p in a['pay_amounts']),
         'has_shuttle': a['has_shuttle'], 'needs_car': a['needs_car'], 'urgent': a['urgent'],
-        'visas': (a.get('visas') or '').replace(' ', ''), 'age': a.get('age') or '',
     }
 
 
 FIELDS = ['action', 'update_slug', 'verdict', 'city', 'audience', 'job_kind', 'rhythm',
-          'shifts', 'hourly_rate', 'pay_amounts', 'has_shuttle', 'needs_car', 'urgent',
-          'visas', 'age']
+          'shifts', 'hourly_rate', 'pay_amounts', 'has_shuttle', 'needs_car', 'urgent']
+
+
+def outcome(res: dict) -> str:
+    v = [it['moderation']['verdict'] for it in res.get('items', [])]
+    if 'error' in res:
+        return 'error'
+    if 'ok' in v:
+        return 'ok'
+    return v[0] if v else 'skip'
 
 
 def compare(sample: list[dict]) -> None:
     db = Db()
-    instructions = (HERE / 'prompt.md').read_text(encoding='utf-8')
-    ai = httpx.Client(base_url='https://api.openai.com/v1', timeout=300, headers={
-        'Authorization': f'Bearer {os.environ["OPENAI_API_KEY"]}',
-        'Content-Type': 'application/json'})
-
-    jobs = []  # (msg index, part index, config, user)
-    for i, m in enumerate(sample):
-        cands = db.rpc('ingest_find_by_phones', {'p_phones': phones_of(m['text'])}) \
-            if phones_of(m['text']) else []
-        m['parts'] = []
-        for j, (part, who) in enumerate(split_parts(m['text'])):
-            user = model_input(part, who or m['sender'], datetime.fromisoformat(m['date']), cands)
-            m['parts'].append({'text': part, 'cands': [c['slug'] for c in cands], 'res': {}})
-            for name, cfg in CONFIGS.items():
-                jobs.append((i, j, name, cfg, user))
-    print(f'Сообщений: {len(sample)}, частей: {sum(len(m["parts"]) for m in sample)}, '
-          f'вызовов: {len(jobs)}')
+    for m in sample:
+        ph = phones_of(m['text'])
+        m['cands'] = db.rpc('ingest_find_by_phones', {'p_phones': ph}) if ph else []
+        m['res'] = {}
+    jobs = [(i, name, cfg) for i in range(len(sample)) for name, cfg in CONFIGS.items()]
+    print(f'Сообщений: {len(sample)}, прогонов: {len(jobs)}')
 
     def run(job):
-        i, j, name, cfg, user = job
-        return i, j, name, call(ai, instructions, cfg, user)
+        i, name, cfg = job
+        return i, name, run_one(sample[i], name, cfg)
 
     with ThreadPoolExecutor(8) as ex:
-        for i, j, name, res in ex.map(run, jobs):
-            sample[i]['parts'][j]['res'][name] = res
+        for i, name, res in ex.map(run, jobs):
+            sample[i]['res'][name] = res
 
     # Итог в лог — только числа.
-    print('\nНастройка: ошибок | сек (медиана / макс) | токенов на разбор: вход (кэш) / выход (рассуждение) | $ на 1000 разборов')
+    print('\nНастройка: ошибок | сек на сообщение (медиана / макс) | вызовов | '
+          'токенов на вызов: вход (кэш) / выход (рассуждение) | $ на 1000 вызовов | '
+          'повторов с подсказкой | итог: ok / doubtful / forbidden / пропуск')
     for name, cfg in CONFIGS.items():
-        rs = [p['res'][name] for m in sample for p in m['parts']]
-        ok = [r for r in rs if 'decision' in r]
+        rs = [m['res'][name] for m in sample]
         secs = sorted(r['sec'] for r in rs)
-        n = max(len(ok), 1)
-        tin = sum(r['in'] for r in ok) / n
-        tc = sum(r['cached'] for r in ok) / n
-        tout = sum(r['out'] for r in ok) / n
-        treas = sum(r['reasoning'] for r in ok) / n
+        calls = max(sum(r['calls'] for r in rs), 1)
+        tin = sum(r['tin'] for r in rs) / calls
+        tc = sum(r['cached'] for r in rs) / calls
+        tout = sum(r['tout'] for r in rs) / calls
+        treas = sum(r['reasoning'] for r in rs) / calls
         p_in, p_c, p_out = PRICE[cfg['model']]
         cost = ((tin - tc) * p_in + tc * p_c + tout * p_out) / 1e6 * 1000
-        print(f'  {name:12} {len(rs) - len(ok):3} | {secs[len(secs) // 2]:5.1f} / {secs[-1]:5.1f} | '
-              f'{tin:6.0f} ({tc:5.0f}) / {tout:5.0f} ({treas:5.0f}) | ${cost:.2f}')
-        errs = {}
+        oc = [outcome(r) for r in rs]
+        print(f'  {name:12} {oc.count("error"):2} | {secs[len(secs) // 2]:5.1f} / {secs[-1]:5.1f} | '
+              f'{calls:3} | {tin:5.0f} ({tc:5.0f}) / {tout:4.0f} ({treas:4.0f}) | ${cost:.2f} | '
+              f'{sum(r.get("retried", 0) for r in rs):2} | '
+              f'{oc.count("ok")} / {oc.count("doubtful")} / {oc.count("forbidden")} / {oc.count("skip")}')
+        errs: dict[str, int] = {}
         for r in rs:
             if 'error' in r:
                 errs[r['error'][:60]] = errs.get(r['error'][:60], 0) + 1
         for e, c in errs.items():
             print(f'      ошибка ×{c}: {e}')
 
-    print('\nСовпадение с mini (по частям, где обе ответили): пропуск/карточка, число карточек, поля первой карточки')
+    print('\nСовпадение с mini (mini-2 — та же mini ещё раз: сколько расходится сама с собой)')
     for name in CONFIGS:
         if name == 'mini':
             continue
-        same_skip = same_n = both = 0
-        field_same = {f: 0 for f in FIELDS}
-        field_n = 0
+        same_oc = same_n = n = fn = 0
+        fs = {f: 0 for f in FIELDS}
         for m in sample:
-            for p in m['parts']:
-                a, b = p['res'].get('mini', {}), p['res'].get(name, {})
-                if 'decision' not in a or 'decision' not in b:
-                    continue
-                both += 1
-                ia, ib = a['decision']['items'], b['decision']['items']
-                same_skip += (not ia) == (not ib)
-                same_n += len(ia) == len(ib)
-                if ia and ib:
-                    field_n += 1
-                    ba, bb = brief(ia[0]), brief(ib[0])
-                    for f in FIELDS:
-                        field_same[f] += ba[f] == bb[f]
-        print(f'  {name}: частей {both}, пропуск/карточка {same_skip}/{both}, '
-              f'число карточек {same_n}/{both}; поля (из {field_n}): '
-              + ', '.join(f'{f} {v}' for f, v in field_same.items()))
+            a, b = m['res']['mini'], m['res'][name]
+            if 'error' in a or 'error' in b:
+                continue
+            n += 1
+            same_oc += outcome(a) == outcome(b)
+            same_n += len(a['items']) == len(b['items'])
+            if a['items'] and b['items']:
+                fn += 1
+                ba, bb = brief(a['items'][0]), brief(b['items'][0])
+                for f in FIELDS:
+                    fs[f] += ba[f] == bb[f]
+        print(f'  {name:12} итог {same_oc}/{n}, карточек столько же {same_n}/{n}; '
+              f'поля первой карточки (из {fn}): ' + ', '.join(f'{f} {v}' for f, v in fs.items()))
 
     (HERE / 'results.json').write_text(json.dumps(sample, ensure_ascii=False, indent=1),
                                        encoding='utf-8')

@@ -68,6 +68,7 @@ KAKAO_ID_BASE = 100_000
 DRY = os.environ.get('INGEST_DRY_RUN') == '1'
 ONLY = os.environ.get('INGEST_ONLY') or ''
 MODEL = os.environ.get('OPENAI_MODEL') or 'gpt-4.1-mini'
+EFFORT = os.environ.get('OPENAI_EFFORT') or 'low'
 MAX_PARSE = int(os.environ.get('INGEST_MAX') or '120')
 
 
@@ -357,7 +358,7 @@ OURS_RE = re.compile(
     # С 12.12.2026 — Конджу и Есан (рядом с Асаном и Чхонаном). 예산 не берём: это ещё и «бюджет».
     r'|Конджу|Гонджу|Есан|Йесан'
     # С 4.12.2026 весь Кёнгидо и Сеул — наш регион.
-    r'|Сеул|К[её]нги|Намъянджу|Намьянджу|Ыйджонбу|Пхочхон|Пачжу|Паджу|Ичхон|Ёджу'
+    r'|Сеул|К[её]нги|Намъянджу|Намьянджу|Ыйджонбу|Пхочхон|Пх?ачжу|Пх?аджу|Ичхон|Ёджу'
     r'|Гоян|Коян|Ильсан|С[оа]н[гн]?нам|Ханам|Кванмён|Квачхон|Янджу|Тондучхон'
     r'|Ёнчхон|Янпх?ён|Капх?ён|Пундан|Пангё'
     r'|Ansan|Siheung|Hwaseong|Incheon|Gimpo|Kimpo|Bucheon|Suwon|Yongin|Pyeongtaek'
@@ -583,11 +584,21 @@ DECISION_SCHEMA = {
 }
 
 
+def model_options(model: str, effort: str = EFFORT) -> dict:
+    """gpt-4.1 — без рассуждения, temperature 0. Модели с рассуждением
+    (gpt-6-luna) — усилие рассуждения вместо temperature."""
+    if model.startswith('gpt-4'):
+        return {'temperature': 0}
+    return {'reasoning': {'effort': effort}}
+
+
 class Parser:
     """Разбор через OpenAI Responses API — тот же ключ и тот же вид запроса,
     что у функции supabase/functions/parse-job-terms."""
 
-    def __init__(self) -> None:
+    def __init__(self, model: str = MODEL, effort: str = EFFORT) -> None:
+        self.model = model
+        self.options = model_options(model, effort)
         self.http = httpx.Client(
             base_url='https://api.openai.com/v1',
             headers={'Authorization': f'Bearer {os.environ["OPENAI_API_KEY"]}',
@@ -597,17 +608,21 @@ class Parser:
         self.calls = 0
         self.tokens_in = 0
         self.tokens_out = 0
+        self.tokens_cached = 0
+        self.tokens_reasoning = 0
 
     def decide(self, msg_text: str, sender: str, when: datetime,
-               candidates: list[dict], hint: str = '') -> Decision:
+               candidates: list[dict], hint: str = '',
+               now: Optional[datetime] = None) -> Decision:
         """hint — подсказка для повторного разбора (ours_far_skip); без неё
-        вид сообщения тот же, что modelInput в feed_ad.ts приложения."""
+        вид сообщения тот же, что modelInput в feed_ad.ts приложения.
+        now — для сравнения моделей на старых сообщениях (compare_models.py)."""
         cand = '\n'.join(
             f'- slug={c["slug"]} | {c["title"]} | {c.get("place") or ""} | '
             f'{(c.get("work_description") or "")[:160]} | '
             f'{"активна" if c["is_active"] else "снята"}'
             for c in candidates) or '(нет)'
-        now = datetime.now(KST)
+        now = now or datetime.now(KST)
         user = (
             f'Сейчас: {now:%d.%m.%Y %H:%M} по Корее.\n'
             f'Сообщение от «{sender}», {when.astimezone(KST):%d.%m.%Y %H:%M}:\n'
@@ -616,10 +631,10 @@ class Parser:
         if hint:
             user += f'\n\nВажно: {hint}'
         r = self.http.post('/responses', json={
-            'model': MODEL,
+            'model': self.model,
             'instructions': self.instructions,
             'input': user,
-            'temperature': 0,
+            **self.options,
             'text': {'format': {'type': 'json_schema', 'name': 'job_ad_decision',
                                 'strict': True, 'schema': DECISION_SCHEMA}},
         })
@@ -630,6 +645,8 @@ class Parser:
         usage = data.get('usage') or {}
         self.tokens_in += usage.get('input_tokens', 0)
         self.tokens_out += usage.get('output_tokens', 0)
+        self.tokens_cached += (usage.get('input_tokens_details') or {}).get('cached_tokens', 0)
+        self.tokens_reasoning += (usage.get('output_tokens_details') or {}).get('reasoning_tokens', 0)
         for item in data.get('output') or []:
             for part in item.get('content') or []:
                 if part.get('type') == 'refusal':
