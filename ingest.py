@@ -57,6 +57,11 @@ KST = timezone(timedelta(hours=9))
 PHONE_RE = re.compile(r'(?:\+?82[\s\-.]*|0)1\s*0[\s\-.]*\d{3,4}[\s\-.]*\d{4}')
 BUMP_EVERY = timedelta(hours=1)
 SAME_TEXT_WINDOW = timedelta(days=3)
+# Сообщения, на которых разбор упал (нет денег на OpenAI, сбой сети или базы),
+# разбираем повторно в каждом запуске — сутки от первой ошибки, не больше
+# RETRY_MAX за запуск (fetch_retries). 14–15.12.2026 так потерялись 104.
+RETRY_WINDOW = timedelta(hours=24)
+RETRY_MAX = 40
 # Повторный пост с правками: совпадение текста с прежним постом того же
 # телефона не меньше 85% за последнюю неделю — поднимаем без модели.
 SIMILAR_MIN = 0.85
@@ -233,14 +238,35 @@ class Db:
         rows = r.json()
         return datetime.fromisoformat(rows[0]['created_at']) if rows else None
 
-    def log(self, **row) -> None:
+    def log(self, retry: bool = False, **row) -> None:
+        """retry — повтор после ошибки: строка «error» уже есть, перезаписать.
+        Новая ошибка оставляет время первой — от него считается RETRY_WINDOW."""
         if DRY:
             return
+        if retry and row.get('decision') != 'error':
+            row['created_at'] = datetime.now(timezone.utc).isoformat()
         r = self.http.post('/feed_ingest_log',
                            params={'on_conflict': 'source,message_id'},
-                           headers={'Prefer': 'resolution=ignore-duplicates'},
+                           headers={'Prefer': 'resolution=' + (
+                               'merge-duplicates' if retry else 'ignore-duplicates')},
                            json=row)
         r.raise_for_status()
+
+    def errors(self) -> list[dict]:
+        """Сообщения с ошибкой разбора за RETRY_WINDOW, старые первыми."""
+        since = (datetime.now(timezone.utc) - RETRY_WINDOW).isoformat()
+        r = self.http.get('/feed_ingest_log', params={
+            'select': 'source,message_id', 'decision': 'eq.error',
+            'created_at': f'gte.{since}', 'order': 'created_at', 'limit': str(RETRY_MAX)})
+        r.raise_for_status()
+        return r.json()
+
+    def kakao_rows(self, ids: list[int]) -> list[dict]:
+        r = self.http.get('/kakao_inbox', params={
+            'select': 'id,source,sender,posted_at,text,truncated',
+            'id': f'in.({",".join(map(str, ids))})'})
+        r.raise_for_status()
+        return r.json()
 
     def active_ads(self) -> Optional[int]:
         """Сколько объявлений сейчас в ленте (активных, не вакансий найма)."""
@@ -757,6 +783,7 @@ class Msg:
     photo: bool = False  # с картинкой (её не читаем — только для журнала)
     # Названия канала / чата и отправителя-канала: это не имя человека.
     chats: tuple[str, ...] = ()
+    retry: bool = False  # повтор после ошибки разбора (fetch_retries)
 
     @property
     def slug_prefix(self) -> str:
@@ -827,6 +854,39 @@ async def fetch(tg, sources, state) -> list[Msg]:
     return out
 
 
+async def fetch_retries(tg, db: 'Db', skip: set[tuple[str, int]]) -> list[Msg]:
+    """Сообщения, на которых разбор упал (decision='error', не старше
+    RETRY_WINDOW): текст заново из Telegram / kakao_inbox. Они уже позади
+    last_message_id — состояние не трогают. skip — уже в этом запуске."""
+    rows = [r for r in db.errors() if (r['source'], r['message_id']) not in skip]
+    out = []
+    kakao = [r['message_id'] - KAKAO_ID_BASE for r in rows if r['source'].startswith('kakao/')]
+    if kakao:
+        for k in db.kakao_rows(kakao):
+            out.append(Msg(k['source'], KAKAO_ID_BASE + k['id'],
+                           datetime.fromisoformat(k['posted_at']),
+                           (k['text'] or '').strip(), k['sender'] or 'Без имени',
+                           bool(k['truncated']), retry=True))
+    by_key: dict[str, list[int]] = {}
+    for r in rows:
+        if not r['source'].startswith('kakao/'):
+            by_key.setdefault(r['source'], []).append(r['message_id'])
+    for key, ids in by_key.items() if tg else ():
+        try:
+            entity = await tg.get_entity(key.split('/')[0])
+            msgs = await tg.get_messages(entity, ids=ids)
+        except Exception as e:  # чат убрали или он недоступен — не повторяем
+            print(f'Повтор: {key} — {type(e).__name__}', file=sys.stderr)
+            continue
+        title = getattr(entity, 'title', None)
+        for m in msgs:
+            if m and not m.action:  # удалённое сообщение — None
+                chats = tuple(x for x in {title, sender_chat(m)} if x)
+                out.append(Msg(key, m.id, m.date, (m.message or '').strip(), sender_name(m),
+                               chats=chats, photo=bool(m.photo), retry=True))
+    return sorted(out, key=lambda x: x.date)
+
+
 # ---------- главный проход ----------
 
 async def run() -> int:
@@ -851,17 +911,25 @@ async def run() -> int:
 
     stats = {'messages': 0, 'no_phone': 0, 'duplicate': 0, 'bump': 0,
              'skip': 0, 'hold': 0, 'new': 0, 'update': 0, 'error': 0,
-             'same_title': 0, 'cut_bump': 0, 'region_retry': 0, 'region_saved': 0}
+             'same_title': 0, 'cut_bump': 0, 'region_retry': 0, 'region_saved': 0,
+             'retry': 0, 'retry_failed': 0}
     new_titles, upd_titles, skipped, errors = [], [], [], []
     done_ids: dict[str, int] = {}
+
+    def mark_done(m: Msg) -> None:
+        # Повтор после ошибки уже позади состояния — его не двигает.
+        if not m.retry:
+            done_ids[m.key] = max(done_ids.get(m.key, 0), m.id)
 
     try:
         batch = (await fetch(tg, sources, state)) if tg else []
         batch += fetch_kakao(db, sources, state)
         batch.sort(key=lambda x: x.date)
+        # Повторы после ошибки — после новых: новые важнее, если упрёмся в MAX_PARSE.
+        batch += await fetch_retries(tg, db, {(m.key, m.id) for m in batch})
         for m in batch:
             key = m.key
-            stats['messages'] += 1
+            stats['retry' if m.retry else 'messages'] += 1
             text = m.text
             h = text_hash(text) if text else 'empty'
             base = {'source': key, 'message_id': m.id,
@@ -870,10 +938,10 @@ async def run() -> int:
             cut = '; текст обрезан уведомлением' if m.truncated else ''
             if not phones and not m.truncated:
                 stats['no_phone'] += 1
-                db.log(**base, decision='skip',
+                db.log(m.retry, **base, decision='skip',
                        note='нет телефона: ' + no_phone_kind(text)
                        + (' + картинка' if m.photo else ''))
-                done_ids[key] = max(done_ids.get(key, 0), m.id)
+                mark_done(m)
                 continue
 
             norm = norm_text(text)
@@ -896,30 +964,30 @@ async def run() -> int:
                 prev = similar
             if not prev and not phones:
                 stats['no_phone'] += 1
-                db.log(**base, decision='skip',
+                db.log(m.retry, **base, decision='skip',
                        note='нет телефона: ' + no_phone_kind(text)
                        + (' + картинка' if m.photo else '') + cut)
-                done_ids[key] = max(done_ids.get(key, 0), m.id)
+                mark_done(m)
                 continue
             if prev:
                 why = (f'похоже на прежний пост на {round(similar["ratio"] * 100)}%{cut}'
                        if similar else None)
                 if is_skipped(prev):
                     stats['duplicate'] += 1
-                    db.log(**base, decision='duplicate', note='тот же текст пропущен ранее')
+                    db.log(m.retry, **base, decision='duplicate', note='тот же текст пропущен ранее')
                 else:
                     last = db.last_bump(prev['slugs'])
                     if last and datetime.now(timezone.utc) - last < BUMP_EVERY:
                         stats['duplicate'] += 1
-                        db.log(**base, decision='duplicate', slugs=prev['slugs'],
+                        db.log(m.retry, **base, decision='duplicate', slugs=prev['slugs'],
                                note=f'поднято меньше часа назад{"; " + why if why else ""}')
                     else:
                         if not DRY:
                             db.rpc('ingest_bump', {'p_slugs': prev['slugs']})
                         stats['bump'] += 1
                         stats['cut_bump'] += revived
-                        db.log(**base, decision='bump', slugs=prev['slugs'], note=why)
-                done_ids[key] = max(done_ids.get(key, 0), m.id)
+                        db.log(m.retry, **base, decision='bump', slugs=prev['slugs'], note=why)
+                mark_done(m)
                 continue
 
             if parser.calls >= MAX_PARSE:
@@ -967,7 +1035,7 @@ async def run() -> int:
                     held_note = 'на проверке: ' + '; '.join(
                         it.moderation.reason or it.moderation.verdict for it, _ in held)
                 if not pairs and held:
-                    db.log(**base, decision='hold', note=held_note[:500])
+                    db.log(m.retry, **base, decision='hold', note=held_note[:500])
                 elif not pairs:
                     reason = (banned_note if banned
                               else far_reason(far[0].ad.place, far[0].ad.title) if far
@@ -976,7 +1044,7 @@ async def run() -> int:
                         reason = f'{reason} (повторно)'
                     stats['skip'] += 1
                     skipped.append(reason or '—')
-                    db.log(**base, decision='skip', note=reason)
+                    db.log(m.retry, **base, decision='skip', note=reason)
                 else:
                     slugs, kinds, picks = [], set(), []
                     for it, part in pairs:
@@ -1008,13 +1076,17 @@ async def run() -> int:
                     note = '; '.join(x for x in [cut[2:], *dict.fromkeys(picks),
                                                  OURS_NOTE if region_retry else None,
                                                  held_note, banned_note] if x) or None
-                    db.log(**base, decision=kind, slugs=slugs,
+                    db.log(m.retry, **base, decision=kind, slugs=slugs,
                            note=note[:500] if note else None)
             except Exception as e:  # одно сообщение не должно ронять весь проход
-                stats['error'] += 1
-                errors.append(f'{key}#{m.id}: {type(e).__name__}: {str(e)[:200]}')
-                db.log(**base, decision='error', note=str(e)[:500])
-            done_ids[key] = max(done_ids.get(key, 0), m.id)
+                # Повтор не удался — о нём уже сообщали при первой ошибке.
+                if m.retry:
+                    stats['retry_failed'] += 1
+                else:
+                    stats['error'] += 1
+                    errors.append(f'{key}#{m.id}: {type(e).__name__}: {str(e)[:200]}')
+                db.log(m.retry, **base, decision='error', note=str(e)[:500])
+            mark_done(m)
 
         # Состояние: до последнего обработанного по каждому источнику.
         for key in state:
@@ -1061,6 +1133,9 @@ def make_summary(stats, new, updated, errors, active) -> str:
     if stats['region_retry']:
         lines.append(f'Наш регион, разобрано повторно: {stats["region_retry"]}, '
                      f'в ленту: {stats["region_saved"]}')
+    if stats['retry']:
+        lines.append(f'После ошибки разобрано повторно: '
+                     f'{stats["retry"] - stats["retry_failed"]} из {stats["retry"]}')
     if active is not None:
         lines.append(f'В ленте: {active}')
     if errors:
