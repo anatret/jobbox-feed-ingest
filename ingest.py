@@ -25,7 +25,8 @@ Kakao обрезает текст в уведомлении до 500 знако�
   TG_API_ID, TG_API_HASH, TG_SESSION   — Telegram (StringSession, см. export_session.py)
   OPENAI_API_KEY                       — тот же ключ, что у parse-job-terms
   SUPABASE_URL, SUPABASE_SERVICE_KEY   — база (сервисный ключ: RPC доступны только ему)
-  OPENAI_MODEL     (по умолчанию gpt-4.1-mini)
+  OPENAI_MODEL     (по умолчанию gpt-6-luna; gpt-4.1-mini OpenAI отключает 14.01.2027)
+  OPENAI_EFFORT    — усилие рассуждения (по умолчанию low; сравнение — compare_models.py)
   INGEST_MAX       — не больше N разборов моделью за запуск (по умолчанию 120)
   INGEST_DRY_RUN=1 — ничего не писать в базу и не слать отчёт (проверка)
   INGEST_REPORT_TO — кому отчёт (по умолчанию «me» — Избранное владельца)
@@ -67,7 +68,7 @@ KAKAO_ID_BASE = 100_000
 
 DRY = os.environ.get('INGEST_DRY_RUN') == '1'
 ONLY = os.environ.get('INGEST_ONLY') or ''
-MODEL = os.environ.get('OPENAI_MODEL') or 'gpt-4.1-mini'
+MODEL = os.environ.get('OPENAI_MODEL') or 'gpt-6-luna'
 EFFORT = os.environ.get('OPENAI_EFFORT') or 'low'
 MAX_PARSE = int(os.environ.get('INGEST_MAX') or '120')
 

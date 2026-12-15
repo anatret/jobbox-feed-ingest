@@ -34,5 +34,6 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          OPENAI_EFFORT: ${{ vars.OPENAI_EFFORT }}
           REPARSE_WRITE: ${{ inputs.write && '1' || '' }}
         run: python reparse_pay.py

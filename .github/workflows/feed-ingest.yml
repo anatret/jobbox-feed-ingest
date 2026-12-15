@@ -37,5 +37,6 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          OPENAI_EFFORT: ${{ vars.OPENAI_EFFORT }}
           INGEST_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: python ingest.py
