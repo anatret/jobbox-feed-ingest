@@ -22,18 +22,30 @@ import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 
 from ingest import (HERE, KAKAO_ID_BASE, KST, OURS_HINT, Db, Parser, is_far,
                     ours_far_skip, phones_of, sender_name, split_parts)
 
-CONFIGS = {
+ALL_CONFIGS = {
     'mini': {'model': 'gpt-4.1-mini'},
     'mini-2': {'model': 'gpt-4.1-mini'},
     'luna-none': {'model': 'gpt-6-luna', 'effort': 'none'},
     'luna-low': {'model': 'gpt-6-luna', 'effort': 'low'},
     'luna-medium': {'model': 'gpt-6-luna', 'effort': 'medium'},
+    # Инструкция с main (prompt_main.md кладут рядом в ветке с правкой prompt.md):
+    # сравнить правку инструкции с тем, что работает сейчас.
+    'luna-main': {'model': 'gpt-6-luna', 'effort': 'low', 'prompt': 'prompt_main.md'},
+    'mini-main': {'model': 'gpt-4.1-mini', 'prompt': 'prompt_main.md'},
 }
+# COMPARE_CONFIGS — имена через запятую (первое — с чем сравнивают остальные).
+CONFIGS = {k: ALL_CONFIGS[k] for k in
+           (os.environ.get('COMPARE_CONFIGS') or 'mini,mini-2,luna-none,luna-low,luna-medium').split(',')}
+BASE = next(iter(CONFIGS))
+# COMPARE_MODE=funnel — случайные сообщения, дошедшие до модели (как есть, без
+# долей по решениям), за COMPARE_DAYS дней; COMPARE_N — сколько.
+MODE = os.environ.get('COMPARE_MODE') or 'strata'
 # Цена за 1 млн токенов: вход, кэшированный вход, выход (рассуждение — как выход).
 PRICE = {'gpt-4.1-mini': (0.40, 0.10, 1.60), 'gpt-6-luna': (0.10, 0.01, 0.50)}
 STRATA = {'new': 25, 'update': 10, 'skip': 20, 'hold': 5}
@@ -46,9 +58,21 @@ def pick_sample(db: Db) -> list[dict]:
     since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     rnd = random.Random(SEED)
     out = []
+    if MODE == 'funnel':
+        days = int(os.environ.get('COMPARE_DAYS') or 6)
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        rows = []
+        for decision in ('new', 'update', 'skip', 'hold'):
+            r = db.http.get('/feed_ingest_log', params={
+                'select': 'source,message_id,decision,note,created_at',
+                'decision': f'eq.{decision}', 'created_at': f'gte.{since}',
+                'phones': 'neq.{}', 'limit': '5000'})
+            r.raise_for_status()
+            rows += [x for x in r.json() if not (x.get('note') or '').startswith('нет телефона')]
+        return rnd.sample(rows, min(int(os.environ.get('COMPARE_N') or 120), len(rows)))
     for decision, n in STRATA.items():
         r = db.http.get('/feed_ingest_log', params={
-            'select': 'source,message_id,decision,note',
+            'select': 'source,message_id,decision,note,created_at',
             'decision': f'eq.{decision}', 'created_at': f'gte.{since}',
             'phones': 'neq.{}', 'order': 'created_at.desc', 'limit': '1000'})
         r.raise_for_status()
@@ -119,6 +143,8 @@ def pipeline(parser: Parser, m: dict, cands: list[dict]) -> dict:
 
 def run_one(m: dict, name: str, cfg: dict) -> dict:
     parser = Parser(cfg['model'], cfg.get('effort', 'low'))
+    if cfg.get('prompt'):
+        parser.instructions = (HERE / cfg['prompt']).read_text(encoding='utf-8')
     t0 = time.monotonic()
     try:
         res = pipeline(parser, m, m['cands'])
@@ -146,6 +172,25 @@ FIELDS = ['action', 'update_slug', 'verdict', 'city', 'audience', 'job_kind', 'r
           'shifts', 'hourly_rate', 'pay_amounts', 'has_shuttle', 'needs_car', 'urgent']
 
 
+def action(res: dict) -> str:
+    """Что стало бы в ленте: new / update (сохранили бы карточку) / hold / forbidden / skip."""
+    if 'error' in res:
+        return 'error'
+    ok = [it for it in res.get('items', []) if it['moderation']['verdict'] == 'ok']
+    if ok:
+        return 'new' if any(it['action'] == 'new' for it in ok) else 'update'
+    v = [it['moderation']['verdict'] for it in res.get('items', [])]
+    return {'doubtful': 'hold'}.get(v[0], v[0]) if v else 'skip'
+
+
+def first_seen(db: Db, slug: str) -> Optional[str]:
+    """Когда карточка впервые появилась в журнале сборщика (None — не от сборщика)."""
+    r = db.http.get('/feed_ingest_log', params={
+        'select': 'created_at', 'slugs': f'cs.{{{slug}}}', 'order': 'created_at.asc', 'limit': '1'})
+    r.raise_for_status()
+    return r.json()[0]['created_at'] if r.json() else None
+
+
 def outcome(res: dict) -> str:
     v = [it['moderation']['verdict'] for it in res.get('items', [])]
     if 'error' in res:
@@ -159,7 +204,13 @@ def compare(sample: list[dict]) -> None:
     db = Db()
     for m in sample:
         ph = phones_of(m['text'])
-        m['cands'] = db.rpc('ingest_find_by_phones', {'p_phones': ph}) if ph else []
+        cands = db.rpc('ingest_find_by_phones', {'p_phones': ph}) if ph else []
+        if m.get('created_at'):
+            # Только карточки, которые были в момент разбора этого сообщения
+            # (иначе модель видит карточку, сделанную из него же).
+            seen = {c['slug']: first_seen(db, c['slug']) for c in cands}
+            cands = [c for c in cands if not seen[c['slug']] or seen[c['slug']] < m['created_at']]
+        m['cands'] = cands
         m['res'] = {}
     jobs = [(i, name, cfg) for i in range(len(sample)) for name, cfg in CONFIGS.items()]
     print(f'Сообщений: {len(sample)}, прогонов: {len(jobs)}')
@@ -198,14 +249,30 @@ def compare(sample: list[dict]) -> None:
         for e, c in errs.items():
             print(f'      ошибка ×{c}: {e}')
 
-    print('\nСовпадение с mini (mini-2 — та же mini ещё раз: сколько расходится сама с собой)')
+    acts = ['new', 'update', 'hold', 'forbidden', 'skip', 'error']
+    print('\nЧто стало бы в ленте (new / update / hold / forbidden / skip / error); в журнале было: '
+          + ' / '.join(str(sum(m['decision'] == d for m in sample)) for d in ('new', 'update', 'hold', 'skip')))
     for name in CONFIGS:
-        if name == 'mini':
+        a = [action(m['res'][name]) for m in sample]
+        print(f'  {name:12} ' + ' / '.join(str(a.count(x)) for x in acts))
+    for name in CONFIGS:
+        if name == BASE:
+            continue
+        moves: dict[str, int] = {}
+        for m in sample:
+            k = f"{action(m['res'][BASE])}→{action(m['res'][name])}"
+            if k.split('→')[0] != k.split('→')[1]:
+                moves[k] = moves.get(k, 0) + 1
+        print(f'  {BASE} → {name}: ' + ', '.join(f'{k} {v}' for k, v in sorted(moves.items(), key=lambda x: -x[1])))
+
+    print(f'\nСовпадение с {BASE}')
+    for name in CONFIGS:
+        if name == BASE:
             continue
         same_oc = same_n = n = fn = 0
         fs = {f: 0 for f in FIELDS}
         for m in sample:
-            a, b = m['res']['mini'], m['res'][name]
+            a, b = m['res'][BASE], m['res'][name]
             if 'error' in a or 'error' in b:
                 continue
             n += 1
@@ -228,6 +295,7 @@ def main() -> None:
     sample = asyncio.run(fetch_texts(rows))
     print(f'Выборка: {len(rows)}, с текстом: {len(sample)}; по решениям: '
           + ', '.join(f'{d} {sum(x["decision"] == d for x in sample)}' for d in STRATA))
+    print('Настройки: ' + ', '.join(CONFIGS) + (f'; режим {MODE}'))
     compare(sample)
 
 

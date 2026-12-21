@@ -5,6 +5,19 @@ name: Сравнить модели разбора
 # (закрытый ключ — только у владельца).
 on:
   workflow_dispatch:
+    inputs:
+      configs:
+        description: 'Настройки через запятую (первая — с чем сравнивают)'
+        default: ''
+      mode:
+        description: 'strata — по долям решений; funnel — случайные дошедшие до модели'
+        default: ''
+      n:
+        description: 'Сколько сообщений (funnel)'
+        default: ''
+      days:
+        description: 'За сколько дней (funnel)'
+        default: ''
 
 # Сессия Telegram — не одновременно со сборщиком.
 concurrency:
@@ -34,6 +47,10 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          COMPARE_CONFIGS: ${{ inputs.configs }}
+          COMPARE_MODE: ${{ inputs.mode }}
+          COMPARE_N: ${{ inputs.n }}
+          COMPARE_DAYS: ${{ inputs.days }}
         run: python compare_models.py
       - name: Шифрование
         if: always()
