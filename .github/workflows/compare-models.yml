@@ -10,7 +10,7 @@ on:
         description: 'Настройки через запятую (первая — с чем сравнивают)'
         default: ''
       mode:
-        description: 'strata — по долям решений; funnel — случайные дошедшие до модели'
+        description: 'strata — по долям решений; funnel — случайные дошедшие до модели; fair — с карточками, какими они были'
         default: ''
       n:
         description: 'Сколько сообщений (funnel)'

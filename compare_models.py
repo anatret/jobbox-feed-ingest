@@ -46,6 +46,9 @@ BASE = next(iter(CONFIGS))
 # COMPARE_MODE=funnel — случайные сообщения, дошедшие до модели (как есть, без
 # долей по решениям), за COMPARE_DAYS дней; COMPARE_N — сколько.
 MODE = os.environ.get('COMPARE_MODE') or 'strata'
+# COMPARE_MODE=fair — обновления и новые (2 : 1) с карточками, какими они были до
+# сообщения: job_listings хранит уже переписанную им карточку, и повтор на ней
+# всегда «совпадает» (ошибка проверки 21.12.2026).
 # Цена за 1 млн токенов: вход, кэшированный вход, выход (рассуждение — как выход).
 PRICE = {'gpt-4.1-mini': (0.40, 0.10, 1.60), 'gpt-6-luna': (0.10, 0.01, 0.50)}
 STRATA = {'new': 25, 'update': 10, 'skip': 20, 'hold': 5}
@@ -54,10 +57,31 @@ SEED = 15122026
 
 # ---------- fetch ----------
 
+def log_rows(db: Db, since: str, *decisions: str) -> list[dict]:
+    out: list[dict] = []
+    while True:
+        r = db.http.get('/feed_ingest_log', params={
+            'select': 'id,source,message_id,decision,note,slugs,created_at',
+            'decision': f'in.({",".join(decisions)})', 'created_at': f'gte.{since}',
+            'order': 'created_at.asc,id.asc', 'limit': '1000', 'offset': str(len(out))})
+        r.raise_for_status()
+        out += r.json()
+        if len(r.json()) < 1000:
+            return out
+
+
 def pick_sample(db: Db) -> list[dict]:
     since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     rnd = random.Random(SEED)
     out = []
+    if MODE == 'fair':
+        days = int(os.environ.get('COMPARE_DAYS') or 7)
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        n = int(os.environ.get('COMPARE_N') or 90)
+        for decision, k in (('update', n * 2 // 3), ('new', n // 3)):
+            rows = log_rows(db, since, decision)
+            out += rnd.sample(rows, min(k, len(rows)))
+        return out
     if MODE == 'funnel':
         days = int(os.environ.get('COMPARE_DAYS') or 6)
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -191,6 +215,58 @@ def first_seen(db: Db, slug: str) -> Optional[str]:
     return r.json()[0]['created_at'] if r.json() else None
 
 
+def restore_cards(sample: list[dict]) -> None:
+    """m['cands'] — карточки, какими их видела модель в момент m: переписанные
+    позже разбираем заново из сообщения, которое было в карточке тогда."""
+    db = Db()
+    since = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+    hist: dict[str, list[dict]] = {}
+    for x in log_rows(db, since, 'new', 'update'):
+        for s in x['slugs'] or []:
+            hist.setdefault(s, []).append(x)
+    need: dict[int, dict] = {}
+    plan = []
+    for m in sample:
+        ph = phones_of(m['text'])
+        for c in db.rpc('ingest_find_by_phones', {'p_phones': ph}) if ph else []:
+            h = hist.get(c['slug'], [])
+            old = [x for x in h if x['created_at'] < m['created_at']]
+            if h and not old:
+                continue  # карточки ещё не было
+            if h and h[-1]['id'] != old[-1]['id']:
+                need[old[-1]['id']] = old[-1]
+                plan.append((m, c, old[-1]))
+            else:
+                plan.append((m, c, None))
+    texts = {x['id']: x for x in asyncio.run(fetch_texts(list(need.values())))}
+
+    def reparse(x: dict):
+        try:
+            return x['id'], pipeline(Parser('gpt-6-luna', 'low'), x, [])['items']
+        except Exception:
+            return x['id'], []
+
+    with ThreadPoolExecutor(16) as ex:
+        items = dict(ex.map(reparse, texts.values()))
+    lost = 0
+    for m in sample:
+        m['cands'] = []
+    for m, c, x in plan:
+        c = dict(c)
+        if x:
+            its = items.get(x['id']) or []
+            if len(its) != len(x['slugs']):
+                lost += 1
+                m['lost'] = m.get('lost', 0) + 1
+                continue
+            a = its[x['slugs'].index(c['slug'])]['ad']
+            c.update(title=a['title'], place=a['place'], work_description=a['work'],
+                     is_active=True, restored=True)
+        m['cands'].append(c)
+    print(f'Карточек-кандидатов: {len(plan)}, восстановлено прежних: '
+          f'{sum(bool(x) for *_, x in plan) - lost}, не удалось: {lost}')
+
+
 def outcome(res: dict) -> str:
     v = [it['moderation']['verdict'] for it in res.get('items', [])]
     if 'error' in res:
@@ -202,7 +278,12 @@ def outcome(res: dict) -> str:
 
 def compare(sample: list[dict]) -> None:
     db = Db()
+    if MODE == 'fair':
+        restore_cards(sample)
     for m in sample:
+        m['res'] = {}
+        if MODE == 'fair':
+            continue
         ph = phones_of(m['text'])
         cands = db.rpc('ingest_find_by_phones', {'p_phones': ph}) if ph else []
         if m.get('created_at'):
@@ -211,7 +292,6 @@ def compare(sample: list[dict]) -> None:
             seen = {c['slug']: first_seen(db, c['slug']) for c in cands}
             cands = [c for c in cands if not seen[c['slug']] or seen[c['slug']] < m['created_at']]
         m['cands'] = cands
-        m['res'] = {}
     jobs = [(i, name, cfg) for i in range(len(sample)) for name, cfg in CONFIGS.items()]
     print(f'Сообщений: {len(sample)}, прогонов: {len(jobs)}')
 
@@ -219,7 +299,7 @@ def compare(sample: list[dict]) -> None:
         i, name, cfg = job
         return i, name, run_one(sample[i], name, cfg)
 
-    with ThreadPoolExecutor(8) as ex:
+    with ThreadPoolExecutor(16) as ex:
         for i, name, res in ex.map(run, jobs):
             sample[i]['res'][name] = res
 
