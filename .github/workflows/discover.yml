@@ -19,7 +19,7 @@ permissions:
 jobs:
   discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -37,3 +37,20 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           DISCOVER_EXTRA: ${{ inputs.extra }}
         run: python discover.py
+      - name: Шифрование ссылок
+        if: always()
+        run: |
+          test -f links.json || exit 0
+          openssl rand -hex 32 > k.txt
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:k.txt -in links.json -out links.enc
+          openssl pkeyutl -encrypt -pubin -inkey compare_pubkey.pem -pkeyopt rsa_padding_mode:oaep -in k.txt -out links.key
+          rm k.txt links.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: links
+          path: |
+            links.enc
+            links.key
+          if-no-files-found: ignore
+          retention-days: 3
