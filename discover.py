@@ -13,7 +13,9 @@
 который workflow шифрует (compare_pubkey.pem).
 
 Переменные: TG_API_ID, TG_API_HASH, TG_SESSION, SUPABASE_URL,
-SUPABASE_SERVICE_KEY; DISCOVER_EXTRA — ещё @имена через запятую.
+SUPABASE_SERVICE_KEY; DISCOVER_EXTRA — ещё @имена через запятую;
+DISCOVER_ONLY=1 — без поиска, только имена из DISCOVER_EXTRA. Тексты с новыми
+телефонами — тоже в links.json: по ним видно, работа это или нет.
 """
 from __future__ import annotations
 
@@ -105,6 +107,7 @@ async def safe(coro):
 async def run() -> int:
     sources = json.load(open('sources.json', encoding='utf-8'))
     ours = {s['chat'].lower() for s in sources if s.get('chat')}
+    only = os.environ.get('DISCOVER_ONLY') in ('1', 'true')
     known = known_phones()
     since = datetime.now(timezone.utc) - timedelta(days=DAYS)
     tg = TelegramClient(StringSession(os.environ['TG_SESSION']),
@@ -122,7 +125,7 @@ async def run() -> int:
             for counter, found in zip((names, invites, kakao), links_of(m)):
                 counter.update(found)
 
-        for chat in sorted(ours):
+        for chat in ([] if only else sorted(ours)):
             try:
                 ent = await tg.get_entity(chat)
                 async for m in tg.iter_messages(ent, limit=PER_SOURCE):
@@ -158,7 +161,7 @@ async def run() -> int:
             await asyncio.sleep(1)
 
         # 2. Поиск по словам.
-        for q in QUERIES:
+        for q in ([] if only else QUERIES):
             try:
                 res = await safe(tg(SearchRequest(q=q, limit=50)))
             except Exception as e:
@@ -178,6 +181,7 @@ async def run() -> int:
 
         # 3. Оценка кандидатов.
         rows = []
+        samples: dict[str, list] = {}
         for name, how in list(cand.items())[:MAX_CANDIDATES]:
             try:
                 ent = ents.get(name) or await safe(tg.get_entity(name))
@@ -197,6 +201,9 @@ async def run() -> int:
                     if ph:
                         with_phone += 1
                         phones.update(ph)
+                        got = samples.setdefault(name, [])
+                        if set(ph) - known and len(got) < 80 and all(x['text'] != t for x in got):
+                            got.append({'text': t, 'date': m.date.isoformat(), 'ours': bool(OURS_RE.search(t))})
                         if OURS_RE.search(t):
                             city += 1
                             city_phones.update(ph)
@@ -224,7 +231,7 @@ async def run() -> int:
                 closed.append({'invite': h, 'n': n, 'error': type(e).__name__})
             await asyncio.sleep(1)
         with open('links.json', 'w', encoding='utf-8') as f:
-            json.dump({'closed': closed, 'kakao': kakao.most_common()}, f, ensure_ascii=False)
+            json.dump({'closed': closed, 'kakao': kakao.most_common(), 'samples': samples}, f, ensure_ascii=False)
         print(f'Закрытых приглашений: {len(invites)}, ссылок KakaoTalk: {len(kakao)}')
     finally:
         await tg.disconnect()
