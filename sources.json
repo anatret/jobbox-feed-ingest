@@ -199,5 +199,65 @@
   {
     "chat": "poseung",
     "note": "Посын (31.12: завод масок, упаковка; 6.12 убирали за шум)"
+  },
+  {
+    "kakao": "Работа Саданжи (арбайт)",
+    "source": "kakao/sadanji",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "🌠Синчанг (Работа,Объявления)",
+    "source": "kakao/sinchang",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "Работа в Корее(한국에서 일하기)",
+    "source": "kakao/rabota-v-koree",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "Работа в Инчоне и рядом!",
+    "source": "kakao/incheon-ryadom",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "🍀ДУНПО АСАН ВАКАНСИИ🍀",
+    "source": "kakao/dunpo-asan",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "Работа и Арбайт-Инчхон Ансан",
+    "source": "kakao/arbait-incheon-ansan",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "ИНЧОН АНСАН ХВАСОНГ РАБОТА",
+    "source": "kakao/incheon-ansan-hwaseong",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "Ансан!Работа!!!",
+    "source": "kakao/ansan-rabota",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "■ Работа ■《Ансан, Инчхон, Хвас",
+    "source": "kakao/ansan-incheon-hwas",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "Арбайт;ильтан;постоянка.",
+    "source": "kakao/arbait-iltan",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "Арбайт Инчхон-Кимпо-Паран",
+    "source": "kakao/incheon-kimpo-paran",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
+  },
+  {
+    "kakao": "г.Чхонджу работа🕵️‍♂️",
+    "source": "kakao/cheongju",
+    "note": "открытый чат KakaoTalk (31.12); очередь kakao_inbox с телефона владельца"
   }
 ]
